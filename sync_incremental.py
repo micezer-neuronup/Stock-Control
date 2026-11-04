@@ -9,51 +9,9 @@ import requests
 from datetime import datetime, timezone
 
 from models import db, Lead, User, GlobalSettings
+from hubspot_maps import PIPELINE_MAP, STAGE_MAP, MARKET_MAPPING, HUBSPOT_LEAD_PROPERTIES, IGNORED_PIPELINES
 
 HUBSPOT_TOKEN = os.getenv("HUBSPOT_TOKEN")
-
-PIPELINE_MAP = {
-    "3784347861": "Leads Academy",
-    "lead-pipeline-id": "Lead pipeline",
-    "3837981938": "Mid-Market Leads",
-    "3856712901": "Enterprise Leads",
-}
-
-STAGE_MAP = {
-    "5300017355": "New (Leads Academy)",
-    "5300017356": "Attempting (Leads Academy)",
-    "5771994358": "Attempting 2 (Leads Academy)",
-    "5771994359": "Attempting 3 (Leads Academy)",
-    "5300017357": "Connected (Leads Academy)",
-    "5433748684": "Contacto a Futuro (Leads Academy)",
-    "5300017358": "Qualified (Leads Academy)",
-    "5300017359": "Disqualified (Leads Academy)",
-    "5404680415": "New (Mid-Market Leads)",
-    "5404680416": "Attempting (Mid-Market Leads)",
-    "5404720329": "Conversation (Mid-Market Leads)",
-    "5476531421": "Hot (Mid-Market Leads)",
-    "5404680418": "Qualified (Mid-Market Leads)",
-    "5404680419": "Disqualified (Mid-Market Leads)",
-    "5459584220": "New (Enterprise Leads)",
-    "5459584221": "Attempting (Enterprise Leads)",
-    "5459584223": "Conversation (Enterprise Leads)",
-    "5490053342": "Hot (Enterprise Leads)",
-    "5459584224": "Qualified (Enterprise Leads)",
-    "5459584225": "Disqualified (Enterprise Leads)",
-}
-
-MARKET_MAPPING = {
-    "ES": 1, "BR": 2, "PT": 2, "BRPT": 2,
-    "FR": 3, "MX": 4, "LATAM": 4, "IT": 5,
-    "US": 6,
-}
-
-HUBSPOT_LEAD_PROPERTIES = [
-    "hs_lead_name", "sdr_who_manages", "hs_pipeline", "hs_pipeline_stage",
-    "inbound_outbound", "hs_analytics_source_data_1", "hs_analytics_source",
-    "industry", "market_hubspot", "hs_createdate", "hs_lastmodifieddate",
-    "lead_priority_score", "vertical_negocio_lead", "segmento",
-]
 
 
 def _parse_ts(raw):
@@ -79,7 +37,7 @@ def _parse_score(raw):
 def _do_sync(since_ts, max_pages=2000):
     """
     Sincroniza leads modificados desde 'since_ts' (datetime naive UTC).
-    Devuelve (imported, updated, skipped_academy, new_last_sync, had_error).
+    Devuelve (imported, updated, skipped, new_last_sync, had_error).
     """
     headers = {
         "Authorization": f"Bearer {HUBSPOT_TOKEN}",
@@ -94,7 +52,7 @@ def _do_sync(since_ts, max_pages=2000):
     after = None
     imported = 0
     updated = 0
-    skipped_academy = 0
+    skipped = 0
     pages = 0
     had_error = False
 
@@ -154,11 +112,14 @@ def _do_sync(since_ts, max_pages=2000):
             raw_pipeline = props.get("hs_pipeline") or ""
             pipeline_name = PIPELINE_MAP.get(raw_pipeline, raw_pipeline or "Sin Pipeline")
 
-            if raw_pipeline == "3784347861" or pipeline_name == "Leads Academy":
-                skipped_academy += 1
-                continue
-
             lead_id = str(hs_lead["id"])
+
+            if raw_pipeline in IGNORED_PIPELINES:
+                existing = db.session.get(Lead, lead_id)
+                if existing:
+                    db.session.delete(existing)
+                skipped += 1
+                continue
 
             hs_market_code = (props.get("market_hubspot") or "").strip().upper()
             assigned_market_id = MARKET_MAPPING.get(hs_market_code, None)
@@ -242,7 +203,7 @@ def _do_sync(since_ts, max_pages=2000):
     if relinked:
         print(f"🔗 Re-link: {relinked} leads reasignados a usuarios existentes")
 
-    return imported, updated, skipped_academy, new_last_sync, had_error
+    return imported, updated, skipped, new_last_sync, had_error
 
 
 def run_sync_incremental():
@@ -259,12 +220,12 @@ def run_sync_incremental():
     imported, updated, skipped, new_ts, had_error = _do_sync(since)
 
     if had_error:
-        print(f"⚠️  Sync falló tras {imported} nuevos, {updated} actualizados, {skipped} Academy ignorados")
+        print(f"⚠️  Sync falló tras {imported} nuevos, {updated} actualizados, {skipped} ignorados")
         print(f"   last_sync_timestamp NO actualizado (sigue en {since})")
     else:
         settings.last_sync_timestamp = new_ts
         db.session.commit()
-        print(f"✅ Sync completado: {imported} nuevos, {updated} actualizados, {skipped} Academy ignorados")
+        print(f"✅ Sync completado: {imported} nuevos, {updated} actualizados, {skipped} ignorados")
         print(f"   next last_sync_timestamp = {new_ts}")
 
     return imported + updated

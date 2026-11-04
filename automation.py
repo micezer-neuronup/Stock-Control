@@ -7,38 +7,14 @@ import os
 import requests
 from datetime import datetime
 from models import db, User, Lead, Market, GlobalSettings, UserMarketTarget
+from hubspot_maps import PIPELINE_MAP, STAGE_MAP, MARKET_MAPPING
+from lead_filters import active_lead, pool_lead
 from sqlalchemy import func
 
 # ----------------------------------------------------------------------------
 # CONFIGURACIÓN
 # ----------------------------------------------------------------------------
-EXCLUDED_STAGES = ['Disqualified', 'Qualified']
-EXCLUDED_PIPELINES = ['Leads Academy']
-
 HUBSPOT_TOKEN = os.getenv("HUBSPOT_TOKEN")
-
-PIPELINE_MAP = {
-    "3837981938": "Mid-Market",
-    "3856712901": "Enterprise",
-    "lead-pipeline-id": "Lead",
-}
-
-STAGE_MAP = {
-    "5404680415": "New (Mid-Market Leads)",
-    "5404680416": "Attempting (Mid-Market Leads)",
-    "5404720329": "Conversation (Mid-Market Leads)",
-    "5476531421": "Hot (Mid-Market Leads)",
-    "5404680418": "Qualified (Mid-Market Leads)",
-    "5404680419": "Disqualified (Mid-Market Leads)",
-    "5459584220": "New (Enterprise Leads)",
-    "5459584221": "Attempting (Enterprise Leads)",
-    "5459584223": "Conversation (Enterprise Leads)",
-    "5490053342": "Hot (Enterprise Leads)",
-    "5459584224": "Qualified (Enterprise Leads)",
-    "5459584225": "Disqualified (Enterprise Leads)",
-}
-
-MARKET_MAPPING = {"ES": 1, "BR": 2, "PT": 2, "BRPT": 2, "FR": 3, "MX": 4, "LATAM": 4, "IT": 5, "US": 6}
 
 COLORS = {
     "reset": "\x1b[0m",
@@ -86,9 +62,7 @@ def is_global_automation_enabled():
 def get_sdr_current_stock(sdr_id):
     return db.session.query(func.count(Lead.id)).filter(
         Lead.user_id == sdr_id,
-        ~Lead.stage.ilike('%Disqualified%'),
-        ~Lead.stage.ilike('%Qualified%'),
-        ~Lead.pipeline.ilike('%Leads Academy%')
+        active_lead()
     ).scalar() or 0
 
 
@@ -123,16 +97,7 @@ def get_sdrs_needing_restock():
 
 
 def get_candidate_leads_from_pool():
-    return Lead.query.filter(
-        (Lead.raw_owner.is_(None)) | (Lead.raw_owner == ''),
-        Lead.market_id.isnot(None),
-        Lead.score.isnot(None),
-        Lead.segment.isnot(None),
-        Lead.vertical.ilike('%NeuronUP%'),
-        ~Lead.stage.ilike('%Disqualified%'),
-        ~Lead.stage.ilike('%Qualified%'),
-        ~Lead.pipeline.ilike('%Leads Academy%'),
-    ).order_by(Lead.score.desc()).all()
+    return Lead.query.filter(pool_lead()).order_by(Lead.score.desc()).all()
 
 
 def get_sdr_allowed_pipelines(sdr):
@@ -321,9 +286,7 @@ def compute_market_currents(sdr):
     ).filter(
         Lead.user_id == sdr.id,
         Lead.market_id.in_(assigned_markets),
-        ~Lead.stage.ilike('%Disqualified%'),
-        ~Lead.stage.ilike('%Qualified%'),
-        ~Lead.pipeline.ilike('%Leads Academy%')
+        active_lead()
     ).group_by(Lead.market_id).all()
     
     currents = {mid: 0 for mid in assigned_markets}
@@ -417,8 +380,7 @@ def run_distribution():
         current_ent = db.session.query(func.count(Lead.id)).filter(
             Lead.user_id == sdr.id,
             Lead.pipeline.ilike('%Enterprise%'),
-            ~Lead.stage.ilike('%Disqualified%'),
-            ~Lead.stage.ilike('%Qualified%')
+            active_lead()
         ).scalar() or 0
         
         target_ent_percent = sdr.target_e_percent
@@ -467,8 +429,7 @@ def run_distribution():
                 Lead.user_id == sdr.id,
                 Lead.market_id == mid,
                 Lead.pipeline.ilike('%Enterprise%'),
-                ~Lead.stage.ilike('%Disqualified%'),
-                ~Lead.stage.ilike('%Qualified%')
+                active_lead()
             ).scalar() or 0
             current_ent_market[mid] = ce
             current_mm_market[mid] = _all_currents.get(mid, 0) - ce
@@ -539,9 +500,9 @@ def run_distribution():
             validation_errors = []
             if 'Disqualified' in stage_name or 'Qualified' in stage_name:
                 validation_errors.append(f"Stage excluido: {stage_name}")
-            if 'Leads Academy' in pipeline_id:
+            if 'Leads Academy' in pipeline_name:
                 validation_errors.append("Pipeline Academy")
-            if pipeline_name not in allowed_pipelines:
+            if not any(p in pipeline_name for p in allowed_pipelines):
                 validation_errors.append(f"Pipeline {pipeline_name} no permitido")
             
             # ─── Caso 1: lead ya tiene SDR en HubSpot ───────────────────
@@ -556,8 +517,7 @@ def run_distribution():
                     current_ent = db.session.query(func.count(Lead.id)).filter(
                         Lead.user_id == sdr.id,
                         Lead.pipeline.ilike('%Enterprise%'),
-                        ~Lead.stage.ilike('%Disqualified%'),
-                        ~Lead.stage.ilike('%Qualified%')
+                        active_lead()
                     ).scalar() or 0
                     space_to_fill = max(0, (sdr.max_stock or 10) - current_stock)
                     
@@ -571,8 +531,7 @@ def run_distribution():
                             Lead.user_id == sdr.id,
                             Lead.market_id == m,
                             Lead.pipeline.ilike('%Enterprise%'),
-                            ~Lead.stage.ilike('%Disqualified%'),
-                            ~Lead.stage.ilike('%Qualified%')
+                            active_lead()
                         ).scalar() or 0
                         current_ent_market[m] = ce
                         current_mm_market[m] = _all_currents2.get(m, 0) - ce

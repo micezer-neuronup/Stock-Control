@@ -6,12 +6,14 @@ from sqlalchemy import func, case, cast, Date
 
 from config import Config
 from models import db, GlobalSettings, Market, User, Lead, LeadHistory, UserMarketTarget
+from lead_filters import not_academy, active_lead, pool_lead, DELETED_STAGE
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from automation import run_distribution, log
 
 from sync_incremental import run_sync_incremental
+from reconcile import run_reconcile
 
 app = Flask(__name__)
 app.config.from_object(Config)
@@ -60,6 +62,20 @@ def run_sync_incremental_with_context():
             log("ERROR", "CRON", f"Error en sync incremental: {str(e)}")
 
 
+# ────── Function: run_reconcile_with_context ──────────────────────────────
+# ─── Wrapper that runs run_reconcile inside the Flask app context
+# ─── Catches exceptions and writes them to the log
+# ──────────────────────────────────────────────────────────────────────────
+def run_reconcile_with_context():
+    with app.app_context():
+        log("INFO", "CRON", "Iniciando reconcile contra HubSpot...")
+        try:
+            missing = run_reconcile()
+            log("INFO", "CRON", f"Reconcile completado: {missing} leads marcados como Deleted")
+        except Exception as e:
+            log("ERROR", "CRON", f"Error en reconcile: {str(e)}")
+
+
 scheduler = BackgroundScheduler(timezone="Europe/Madrid")
 
 if not scheduler.get_job("daily_distribution"):
@@ -75,8 +91,14 @@ if not scheduler.get_job("daily_distribution"):
          id="hourly_sync",
          replace_existing=True
      )
+     scheduler.add_job(
+         run_reconcile_with_context,
+         CronTrigger(hour=6, minute=15),
+         id="daily_reconcile",
+         replace_existing=True
+     )
      scheduler.start()
-     log("INFO", "CRON", "Scheduler iniciado: distribución diaria 12:00 + sync incremental cada hora (Europe/Madrid)")
+     log("INFO", "CRON", "Scheduler iniciado: sync cada hora (:00) + distribución cada hora (:30) + reconcile diario 06:15 (Europe/Madrid)")
 else:
      log("INFO", "CRON", "Scheduler ya estaba iniciado")
 
@@ -92,19 +114,18 @@ def get_leads():
         query = query.filter_by(market_id=market_id)
 
     leads = query.all()
+    market_names = {m.id: m.name for m in Market.query.all()}
+    user_names = {u.id: u.name for u in User.query.all()}
 
     results = []
     for lead in leads:
-        assigned_user = lead.user if hasattr(lead, 'user') else getattr(lead, 'owner', None)
-        owner_name = assigned_user.name if assigned_user else "Lead Pool"
-
         results.append({
             "id": lead.id,
             "name": lead.name,
             "market_id": lead.market_id,
-            "market_name": lead.market.name if lead.market else "Sin Mercado",
+            "market_name": market_names.get(lead.market_id, "Sin Mercado"),
             "user_id": lead.user_id,
-            "owner_name": owner_name,
+            "owner_name": user_names.get(lead.user_id, "Lead Pool"),
             "pipeline": lead.pipeline,
             "stage": lead.stage,
             "origin": lead.origin,
@@ -126,35 +147,30 @@ def get_users():
     for u in users:
         current_stock = db.session.query(func.count(Lead.id)).filter(
             Lead.user_id == u.id,
-            ~Lead.stage.ilike('%Qualified%'),
-            ~Lead.stage.ilike('%Disqualified%')
+            active_lead()
         ).scalar() or 0
 
         inbound_count = db.session.query(func.count(Lead.id)).filter(
             Lead.user_id == u.id,
-            ~Lead.stage.ilike('%Qualified%'),
-            ~Lead.stage.ilike('%Disqualified%'),
+            active_lead(),
             Lead.origin.ilike('%inbound%')
         ).scalar() or 0
 
         outbound_count = db.session.query(func.count(Lead.id)).filter(
             Lead.user_id == u.id,
-            ~Lead.stage.ilike('%Qualified%'),
-            ~Lead.stage.ilike('%Disqualified%'),
+            active_lead(),
             (Lead.origin.notilike('%inbound%')) | (Lead.origin.is_(None))
         ).scalar() or 0
 
         mm_count = db.session.query(func.count(Lead.id)).filter(
             Lead.user_id == u.id,
-            ~Lead.stage.ilike('%Qualified%'),
-            ~Lead.stage.ilike('%Disqualified%'),
+            active_lead(),
             Lead.pipeline.ilike('%Mid-Market%')
         ).scalar() or 0
 
         ent_count = db.session.query(func.count(Lead.id)).filter(
             Lead.user_id == u.id,
-            ~Lead.stage.ilike('%Qualified%'),
-            ~Lead.stage.ilike('%Disqualified%'),
+            active_lead(),
             Lead.pipeline.ilike('%Enterprise%')
         ).scalar() or 0
 
@@ -170,9 +186,7 @@ def get_users():
         ).filter(
             Lead.user_id == u.id,
             Lead.market_id.isnot(None),
-            ~Lead.stage.ilike('%Disqualified%'),
-            ~Lead.stage.ilike('%Qualified%'),
-            ~Lead.pipeline.ilike('%Leads Academy%')
+            active_lead()
         ).group_by(Lead.market_id).all()
 
         market_breakdown = {}
@@ -180,9 +194,7 @@ def get_users():
             base_q = db.session.query(func.count(Lead.id)).filter(
                 Lead.user_id == u.id,
                 Lead.market_id == mid,
-                ~Lead.stage.ilike('%Disqualified%'),
-                ~Lead.stage.ilike('%Qualified%'),
-                ~Lead.pipeline.ilike('%Leads Academy%')
+                active_lead()
             )
             total_m = base_q.scalar() or 0
             inbound_m = base_q.filter(Lead.origin.ilike('%inbound%')).scalar() or 0
@@ -263,13 +275,13 @@ def get_user_leads(user_id):
 
     leads = Lead.query.filter(
         Lead.user_id == user_id,
-        ~Lead.stage.ilike('%Qualified%'),
-        ~Lead.stage.ilike('%Disqualified%')
+        active_lead()
     ).all()
+    market_names = {m.id: m.name for m in Market.query.all()}
 
     result = [{
         "id": l.id,
-        "market_name": l.market.name if l.market else "Sin mercado",
+        "market_name": market_names.get(l.market_id, "Sin mercado"),
         "status": l.stage,
         "score": l.score,
         "owner_name": user.name,
@@ -315,29 +327,10 @@ def force_user_restock(user_id):
 
 @app.route('/api/stock-control', methods=['GET'])
 def get_dashboard_stats():
-    EXCLUDED_PIPELINES = ['Leads Academy']
-
-    ALIVE_FILTER = (
-        ~Lead.stage.ilike('%Disqualified%') &
-        ~Lead.pipeline.in_(EXCLUDED_PIPELINES)
-    )
-
-    POOL_FILTER = (
-        (Lead.raw_owner.is_(None) | (Lead.raw_owner == '')) &
-        Lead.market_id.isnot(None) &
-        Lead.score.isnot(None) &
-        Lead.segment.isnot(None) &
-        Lead.vertical.ilike('%NeuronUP%') &
-        ~Lead.stage.ilike('%Disqualified%') &
-        ~Lead.stage.ilike('%Qualified%') &
-        ~Lead.pipeline.ilike('%Leads Academy%')
-    )
-
-    WORKLOAD_FILTER = (
-        ~Lead.stage.ilike('%Disqualified%') &
-        ~Lead.stage.ilike('%Qualified%') &
-        ~Lead.pipeline.in_(EXCLUDED_PIPELINES)
-    )
+    # Note: includes Qualified leads (only Disqualified and Deleted excluded)
+    ALIVE_FILTER = ~Lead.stage.ilike('%Disqualified%') & (Lead.stage != DELETED_STAGE) & not_academy()
+    POOL_FILTER = pool_lead()
+    WORKLOAD_FILTER = active_lead()
 
     # ─── 1. HERO METRICS ────────────────────────────────────
     total_vivos = db.session.query(func.count(Lead.id)).filter(ALIVE_FILTER).scalar() or 0
@@ -360,7 +353,7 @@ def get_dashboard_stats():
     ).scalar() or 0
 
     total_descalificados = db.session.query(func.count(Lead.id)).filter(
-        ~Lead.pipeline.in_(EXCLUDED_PIPELINES),
+        not_academy(),
         Lead.stage.ilike('%Disqualified%')
     ).scalar() or 0
 
@@ -531,7 +524,7 @@ def get_dashboard_stats():
         })
 
     # ─── 4. ESTADOS ────────────────────────────────────────
-    BASE_FILTER = ~Lead.pipeline.in_(EXCLUDED_PIPELINES)
+    BASE_FILTER = not_academy()
 
     new_count = db.session.query(func.count(Lead.id)).filter(
         BASE_FILTER, Lead.stage.ilike('%New%')
