@@ -114,8 +114,12 @@ def get_hubspot_lead(lead_id, headers):
     
     log("DEBUG", "hubspot", "Fetch lead desde HubSpot", {"lead_id": lead_id})
     
-    response = requests.get(url, headers=headers, params=params)
-    
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=30)
+    except requests.RequestException as e:
+        log("ERROR", "hubspot", "Error de red al obtener lead", {"lead_id": lead_id, "error": str(e)})
+        return None
+
     if response.status_code != 200:
         log("ERROR", "hubspot", "Error al obtener lead de HubSpot", {
             "lead_id": lead_id,
@@ -140,8 +144,12 @@ def update_hubspot_lead_owner(lead_id, sdr_hubspot_user_id, headers):
         "sdr_hubspot_id": sdr_hubspot_user_id
     })
     
-    response = requests.patch(url, headers=headers, json=body)
-    
+    try:
+        response = requests.patch(url, headers=headers, json=body, timeout=30)
+    except requests.RequestException as e:
+        log("ERROR", "hubspot", "Error de red en PATCH", {"lead_id": lead_id, "error": str(e)})
+        return False
+
     if response.status_code == 200:
         log("INFO", "hubspot", "PATCH exitoso", {"lead_id": lead_id})
         return True
@@ -154,12 +162,13 @@ def update_hubspot_lead_owner(lead_id, sdr_hubspot_user_id, headers):
         return False
 
 
-def assign_lead_to_sdr(lead_id, sdr_id):
+def assign_lead_to_sdr(lead_id, sdr):
     lead = db.session.get(Lead, lead_id)
     if lead:
-        lead.user_id = sdr_id
+        lead.user_id = sdr.id
+        lead.raw_owner = sdr.hubspot_user_id
         lead.last_updated = datetime.utcnow()
-        log("DEBUG", "distribution", "Lead asignado en BD local", {"lead_id": lead_id, "sdr_id": sdr_id})
+        log("DEBUG", "distribution", "Lead asignado en BD local", {"lead_id": lead_id, "sdr_id": sdr.id})
         return True
     return False
 
@@ -181,6 +190,7 @@ def update_local_lead_from_hubspot(lead, props):
     lead.market_id = market_id
     
     sdr_owner = props.get("sdr_who_manages")
+    lead.raw_owner = sdr_owner or None
     if sdr_owner:
         local_sdr = User.query.filter_by(hubspot_user_id=sdr_owner).first()
         if local_sdr:
@@ -314,7 +324,9 @@ def compute_market_spaces(sdr):
 
 # ────── Distribución principal ───────────────────────────────────────────
 
-def run_distribution():
+MAX_RESTARTS = 5
+
+def run_distribution(_restarts=0):
     headers = {
         "Authorization": f"Bearer {HUBSPOT_TOKEN}",
         "Content-Type": "application/json",
@@ -602,7 +614,7 @@ def run_distribution():
             if not update_hubspot_lead_owner(lead.id, sdr.hubspot_user_id, headers):
                 return 'skipped'
             
-            if assign_lead_to_sdr(lead.id, sdr.id):
+            if assign_lead_to_sdr(lead.id, sdr):
                 total_assigned += 1
                 log("INFO", "distribution", f"Lead {'ENT' if is_ent else 'MM'} asignado", {
                     "lead_id": lead.id,
@@ -773,8 +785,11 @@ def run_distribution():
     db.session.commit()
     
     if restart_needed:
+        if _restarts >= MAX_RESTARTS:
+            log("WARN", "distribution", "Máximo de reinicios alcanzado, se reintentará en el próximo ciclo", {"restarts": _restarts})
+            return total_assigned
         log("INFO", "distribution", "Reiniciando distribución debido a cambios detectados")
-        return run_distribution()
+        return total_assigned + run_distribution(_restarts + 1)
     
     log("INFO", "distribution", "Distribución completada", {"total_assigned": total_assigned})
     
@@ -782,6 +797,7 @@ def run_distribution():
 
 
 if __name__ == "__main__":
+    os.environ["DISABLE_SCHEDULER"] = "1"
     from app import app
     with app.app_context():
         run_distribution()

@@ -1,11 +1,10 @@
 import os
-from datetime import datetime, timedelta, timezone
 from flask import Flask, jsonify, request
 from flask_cors import CORS
-from sqlalchemy import func, case, cast, Date
+from sqlalchemy import func
 
 from config import Config
-from models import db, GlobalSettings, Market, User, Lead, LeadHistory, UserMarketTarget
+from models import db, Market, User, Lead, UserMarketTarget, get_settings
 from lead_filters import not_academy, active_lead, pool_lead, DELETED_STAGE
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -30,12 +29,7 @@ db.init_app(app)
 
 with app.app_context():
     db.create_all()
-    
-    # Semilla inicial para GlobalSettings si está vacía
-    if not GlobalSettings.query.first():
-        default_settings = GlobalSettings(automation_enabled=True)
-        db.session.add(default_settings)
-        db.session.commit()
+    get_settings()
 
 
 
@@ -76,31 +70,33 @@ def run_reconcile_with_context():
             log("ERROR", "CRON", f"Error en reconcile: {str(e)}")
 
 
+# Scheduler: runs only in the web server process.
+# Scripts (sync_incremental.py, automation.py, reconcile.py) set DISABLE_SCHEDULER=1
+# so they don't start a second one.
+# Gunicorn must run with 1 worker, otherwise every job runs once per worker.
 scheduler = BackgroundScheduler(timezone="Europe/Madrid")
 
-if not scheduler.get_job("daily_distribution"):
-     scheduler.add_job(
-         run_distribution_with_context,
-         CronTrigger(minute=30),
-         id="daily_distribution",
-         replace_existing=True
-     )
-     scheduler.add_job(
-         run_sync_incremental_with_context,
-         CronTrigger(minute=0),
-         id="hourly_sync",
-         replace_existing=True
-     )
-     scheduler.add_job(
-         run_reconcile_with_context,
-         CronTrigger(hour=6, minute=15),
-         id="daily_reconcile",
-         replace_existing=True
-     )
-     scheduler.start()
-     log("INFO", "CRON", "Scheduler iniciado: sync cada hora (:00) + distribución cada hora (:30) + reconcile diario 06:15 (Europe/Madrid)")
-else:
-     log("INFO", "CRON", "Scheduler ya estaba iniciado")
+if os.getenv("DISABLE_SCHEDULER") != "1":
+    scheduler.add_job(
+        run_distribution_with_context,
+        CronTrigger(minute=30),
+        id="daily_distribution",
+        replace_existing=True
+    )
+    scheduler.add_job(
+        run_sync_incremental_with_context,
+        CronTrigger(minute=0),
+        id="hourly_sync",
+        replace_existing=True
+    )
+    scheduler.add_job(
+        run_reconcile_with_context,
+        CronTrigger(hour=6, minute=15),
+        id="daily_reconcile",
+        replace_existing=True
+    )
+    scheduler.start()
+    log("INFO", "CRON", "Scheduler iniciado: sync cada hora (:00) + distribución cada hora (:30) + reconcile diario 06:15 (Europe/Madrid)")
 
 
 # ────── Routes ────────────────────────────────────────────────────────────────
@@ -289,40 +285,6 @@ def get_user_leads(user_id):
     } for l in leads]
 
     return jsonify(result), 200
-
-
-@app.route('/api/users/<int:user_id>/restock', methods=['POST'])
-def force_user_restock(user_id):
-    user = db.session.get(User, user_id)
-    if not user:
-        return jsonify({"error": "Usuario no encontrado"}), 404
-
-    alive_condition = ~Lead.stage.ilike('%Qualified%') & ~Lead.stage.ilike('%Disqualified%')
-    
-    current_stock = db.session.query(func.count(Lead.id)).filter(
-        Lead.user_id == user.id,
-        alive_condition
-    ).scalar() or 0
-
-    space_available = (user.max_stock or 10) - current_stock
-    if space_available <= 0:
-        return jsonify({"message": f"{user.name} ya está al máximo ({current_stock}/{user.max_stock})"}), 200
-
-    allowed_pipes = user.allowed_pipelines or []
-    
-    pool_leads = Lead.query.filter(
-        Lead.user_id.is_(None),
-        Lead.market_id.in_([m.id for m in user.markets]),
-        Lead.pipeline.in_(allowed_pipes),
-        alive_condition
-    ).order_by(Lead.score.desc(), Lead.id.asc()).limit(space_available).all()
-
-    assigned_count = len(pool_leads)
-    for lead in pool_leads:
-        lead.user_id = user.id
-
-    db.session.commit()
-    return jsonify({"message": f"Se han recargado {assigned_count} leads a {user.name}"}), 200
 
 
 @app.route('/api/stock-control', methods=['GET'])
@@ -626,9 +588,7 @@ def distribute_leads():
 @app.route('/api/global-automation', methods=['GET'])
 def get_global_automation():
     """Obtiene el estado de automatización global."""
-    setting = GlobalSettings.query.first()
-    enabled = setting.automation_enabled if setting else True
-    return jsonify({"automation_enabled": enabled}), 200
+    return jsonify({"automation_enabled": get_settings().automation_enabled}), 200
 
 
 @app.route('/api/markets', methods=['GET'])
@@ -650,13 +610,7 @@ def update_global_automation():
     data = request.json or {}
     enabled = data.get("enabled", True)
     
-    setting = GlobalSettings.query.first()
-    if setting:
-        setting.automation_enabled = enabled
-    else:
-        setting = GlobalSettings(automation_enabled=enabled)
-        db.session.add(setting)
-    
+    get_settings().automation_enabled = enabled
     db.session.commit()
     return jsonify({"message": "Automatización global actualizada"}), 200
 
@@ -759,11 +713,7 @@ def delete_user_market_targets(user_id):
 
 @app.route('/api/dashboard-settings', methods=['GET'])
 def get_dashboard_settings():
-    setting = GlobalSettings.query.first()
-    if not setting:
-        setting = GlobalSettings(automation_enabled=True)
-        db.session.add(setting)
-        db.session.commit()
+    setting = get_settings()
     return jsonify({
         "pool_auto_rotate": setting.pool_auto_rotate or False,
         "assigned_auto_rotate": setting.assigned_auto_rotate or False,
@@ -775,10 +725,7 @@ def get_dashboard_settings():
 @app.route('/api/dashboard-settings', methods=['PUT'])
 def update_dashboard_settings():
     data = request.json or {}
-    setting = GlobalSettings.query.first()
-    if not setting:
-        setting = GlobalSettings(automation_enabled=True)
-        db.session.add(setting)
+    setting = get_settings()
 
     if "pool_auto_rotate" in data:
         setting.pool_auto_rotate = bool(data["pool_auto_rotate"])

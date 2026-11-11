@@ -94,6 +94,7 @@ def run_reconcile(dry_run=False):
 
 
 if __name__ == "__main__":
+    os.environ["DISABLE_SCHEDULER"] = "1"
     from app import app
     with app.app_context():
         run_reconcile(dry_run="--dry-run" in sys.argv)

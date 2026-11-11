@@ -22,6 +22,19 @@ class GlobalSettings(db.Model):
     metrics_auto_rotate = db.Column(db.Boolean, default=False)   # ← nuevo
 
 
+# ────── Function: get_settings ────────────────────────────────────────────
+# ─── Returns the single GlobalSettings row
+# ─── Creates it with default values if it doesn't exist yet
+# ──────────────────────────────────────────────────────────────────────────
+def get_settings():
+    setting = GlobalSettings.query.first()
+    if not setting:
+        setting = GlobalSettings(automation_enabled=True)
+        db.session.add(setting)
+        db.session.commit()
+    return setting
+
+
 class Market(db.Model):
     __tablename__ = 'markets'
     id = db.Column(db.Integer, primary_key=True)

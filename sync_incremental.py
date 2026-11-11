@@ -6,12 +6,15 @@
 import os
 import time
 import requests
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
-from models import db, Lead, User, GlobalSettings
+from models import db, Lead, User, get_settings
 from hubspot_maps import PIPELINE_MAP, STAGE_MAP, MARKET_MAPPING, HUBSPOT_LEAD_PROPERTIES, IGNORED_PIPELINES
 
 HUBSPOT_TOKEN = os.getenv("HUBSPOT_TOKEN")
+
+# Re-read the last minutes on every run: HubSpot's search index can lag behind real changes
+SYNC_OVERLAP = timedelta(minutes=10)
 
 
 def _parse_ts(raw):
@@ -78,7 +81,7 @@ def _do_sync(since_ts, max_pages=2000):
         # Reintentos con backoff exponencial en caso de 429
         r = None
         for attempt in range(6):
-            r = requests.post(url, headers=headers, json=body)
+            r = requests.post(url, headers=headers, json=body, timeout=30)
             if r.status_code == 429:
                 wait = 2 ** attempt  # 1, 2, 4, 8, 16, 32 segundos
                 print(f"⏳ Rate limit 429, esperando {wait}s (intento {attempt+1}/6)...")
@@ -208,16 +211,12 @@ def _do_sync(since_ts, max_pages=2000):
 
 def run_sync_incremental():
     """Asume que ya estás dentro de un app_context."""
-    settings = GlobalSettings.query.first()
-    if not settings:
-        settings = GlobalSettings(automation_enabled=True)
-        db.session.add(settings)
-        db.session.commit()
+    settings = get_settings()
 
     since = settings.last_sync_timestamp
     print(f"🔄 Sync incremental desde: {since or 'PRIMERA VEZ (todo)'}")
 
-    imported, updated, skipped, new_ts, had_error = _do_sync(since)
+    imported, updated, skipped, new_ts, had_error = _do_sync(since - SYNC_OVERLAP if since else None)
 
     if had_error:
         print(f"⚠️  Sync falló tras {imported} nuevos, {updated} actualizados, {skipped} ignorados")
@@ -232,6 +231,7 @@ def run_sync_incremental():
 
 
 if __name__ == "__main__":
+    os.environ["DISABLE_SCHEDULER"] = "1"
     from app import app
     with app.app_context():
         run_sync_incremental()
