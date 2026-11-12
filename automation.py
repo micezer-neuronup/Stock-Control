@@ -6,7 +6,7 @@
 import os
 import requests
 from datetime import datetime
-from models import db, User, Lead, Market, GlobalSettings, UserMarketTarget
+from models import db, User, Lead, Market, GlobalSettings, UserMarketTarget, DistributionRun, DistributionAssignment
 from hubspot_maps import PIPELINE_MAP, STAGE_MAP, MARKET_MAPPING
 from lead_filters import active_lead, pool_lead
 from sqlalchemy import func
@@ -162,12 +162,23 @@ def update_hubspot_lead_owner(lead_id, sdr_hubspot_user_id, headers):
         return False
 
 
-def assign_lead_to_sdr(lead_id, sdr):
+def assign_lead_to_sdr(lead_id, sdr, run=None):
     lead = db.session.get(Lead, lead_id)
     if lead:
         lead.user_id = sdr.id
         lead.raw_owner = sdr.hubspot_user_id
         lead.last_updated = datetime.utcnow()
+        if run is not None:
+            db.session.add(DistributionAssignment(
+                run_id=run.id,
+                lead_id=lead.id,
+                lead_name=lead.name,
+                user_id=sdr.id,
+                user_name=sdr.name,
+                market_id=lead.market_id,
+                pipeline=lead.pipeline,
+                score=lead.score,
+            ))
         log("DEBUG", "distribution", "Lead asignado en BD local", {"lead_id": lead_id, "sdr_id": sdr.id})
         return True
     return False
@@ -326,18 +337,22 @@ def compute_market_spaces(sdr):
 
 MAX_RESTARTS = 5
 
-def run_distribution(_restarts=0):
+def run_distribution(_restarts=0, run=None):
+    """`run` (DistributionRun, optional): where assignments and notes are recorded for the history."""
     headers = {
         "Authorization": f"Bearer {HUBSPOT_TOKEN}",
         "Content-Type": "application/json",
     }
-    
+
     log("INFO", "distribution", "Iniciando distribución automática de leads")
-    
+
     sdrs_needing = get_sdrs_needing_restock()
-    
+
     if not sdrs_needing:
         log("INFO", "distribution", "Ningún SDR necesita restock")
+        if run is not None and _restarts == 0:
+            run.note = ("Automatización global desactivada" if not is_global_automation_enabled()
+                        else "Ningún SDR necesita restock")
         return 0
     
     log("INFO", "distribution", f"SDRs que necesitan restock: {len(sdrs_needing)}")
@@ -355,6 +370,8 @@ def run_distribution(_restarts=0):
     
     if not candidates:
         log("WARN", "distribution", "No hay leads en el pool para asignar")
+        if run is not None and _restarts == 0:
+            run.note = "No hay leads en el pool para asignar"
         return 0
     
     total_assigned = 0
@@ -614,7 +631,7 @@ def run_distribution(_restarts=0):
             if not update_hubspot_lead_owner(lead.id, sdr.hubspot_user_id, headers):
                 return 'skipped'
             
-            if assign_lead_to_sdr(lead.id, sdr):
+            if assign_lead_to_sdr(lead.id, sdr, run):
                 total_assigned += 1
                 log("INFO", "distribution", f"Lead {'ENT' if is_ent else 'MM'} asignado", {
                     "lead_id": lead.id,
@@ -789,15 +806,46 @@ def run_distribution(_restarts=0):
             log("WARN", "distribution", "Máximo de reinicios alcanzado, se reintentará en el próximo ciclo", {"restarts": _restarts})
             return total_assigned
         log("INFO", "distribution", "Reiniciando distribución debido a cambios detectados")
-        return total_assigned + run_distribution(_restarts + 1)
-    
+        if run is not None:
+            run.restarts = _restarts + 1
+        return total_assigned + run_distribution(_restarts + 1, run)
+
     log("INFO", "distribution", "Distribución completada", {"total_assigned": total_assigned})
-    
+
     return total_assigned
+
+
+# ────── Function: run_distribution_logged ─────────────────────────────────
+# ─── Creates a DistributionRun row, runs the distribution and saves the result
+# ─── trigger: 'automatica' (hourly job), 'manual' (API) or 'script' (CLI)
+# ─── On error the run is saved with status 'error' and the exception is re-raised
+# ──────────────────────────────────────────────────────────────────────────
+def run_distribution_logged(trigger):
+    run = DistributionRun(trigger=trigger, status='running')
+    db.session.add(run)
+    db.session.commit()
+    run_id = run.id
+
+    try:
+        total = run_distribution(run=run)
+    except Exception as e:
+        db.session.rollback()
+        run = db.session.get(DistributionRun, run_id)
+        run.status = 'error'
+        run.error = str(e)[:2000]
+        run.finished_at = datetime.utcnow()
+        db.session.commit()
+        raise
+
+    run.status = 'ok'
+    run.total_assigned = total
+    run.finished_at = datetime.utcnow()
+    db.session.commit()
+    return total
 
 
 if __name__ == "__main__":
     os.environ["DISABLE_SCHEDULER"] = "1"
     from app import app
     with app.app_context():
-        run_distribution()
+        run_distribution_logged('script')

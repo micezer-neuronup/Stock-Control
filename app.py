@@ -1,15 +1,17 @@
 import os
+import requests
 from flask import Flask, jsonify, request
 from flask_cors import CORS
-from sqlalchemy import func
+from sqlalchemy import func, or_
 
 from config import Config
-from models import db, Market, User, Lead, UserMarketTarget, get_settings
+from models import (db, Market, User, Lead, UserMarketTarget, get_settings,
+                    DistributionRun, DistributionAssignment, UserDeletion)
 from lead_filters import not_academy, active_lead, pool_lead, DELETED_STAGE
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
-from automation import run_distribution, log
+from automation import run_distribution_logged, log, compute_market_spaces
 
 from sync_incremental import run_sync_incremental
 from reconcile import run_reconcile
@@ -37,7 +39,7 @@ def run_distribution_with_context():
     with app.app_context():
         log("INFO", "CRON", "Iniciando distribución automática programada...")
         try:
-            assigned = run_distribution()
+            assigned = run_distribution_logged('automatica')
             log("INFO", "CRON", f"Distribución programada completada: {assigned} leads asignados")
         except Exception as e:
             log("ERROR", "CRON", f"Error en distribución programada: {str(e)}")
@@ -139,6 +141,10 @@ def get_leads():
 @app.route('/api/users/', methods=['GET'])
 def get_users():
     users = User.query.all()
+    targets_by_user = {}
+    for t in UserMarketTarget.query.all():
+        targets_by_user.setdefault(t.user_id, {})[t.market_id] = t.target_percent
+
     result = []
     for u in users:
         current_stock = db.session.query(func.count(Lead.id)).filter(
@@ -227,6 +233,7 @@ def get_users():
             "e_percent": e_percent,
             "target_e_percent": target_e_percent,
             "market_breakdown": market_breakdown,
+            "market_targets": targets_by_user.get(u.id),
         })
     return jsonify(result), 200
 
@@ -263,6 +270,163 @@ def update_user(user_id):
     return jsonify({"message": "Usuario actualizado correctamente"}), 200
 
 
+# Only these people can delete users (they pick their name; every deletion is audited)
+ADMINS = ["Michael Ezeh", "Lucas Jimenez"]
+
+
+@app.route('/api/admins', methods=['GET'])
+def get_admins():
+    return jsonify(ADMINS), 200
+
+
+# ────── Function: delete_user ─────────────────────────────────────────────
+# ─── Requires an admin name from ADMINS (who is deleting)
+# ─── Refuses if the user still has active leads (stock must be empty)
+# ─── Closed leads are unlinked (raw_owner kept), the deletion is audited
+# ──────────────────────────────────────────────────────────────────────────
+@app.route('/api/users/<int:user_id>', methods=['DELETE'])
+def delete_user(user_id):
+    user = db.session.get(User, user_id)
+    if not user:
+        return jsonify({"error": "Usuario no encontrado"}), 404
+
+    data = request.json or {}
+    deleted_by = data.get("deleted_by")
+    if deleted_by not in ADMINS:
+        return jsonify({"error": "Solo los administradores pueden eliminar usuarios"}), 403
+
+    active = db.session.query(func.count(Lead.id)).filter(Lead.user_id == user.id, active_lead()).scalar() or 0
+    if active > 0:
+        return jsonify({"error": f"No se puede eliminar: tiene {active} leads activos"}), 409
+
+    unlinked = Lead.query.filter(Lead.user_id == user.id).update({Lead.user_id: None}, synchronize_session=False)
+    db.session.add(UserDeletion(
+        user_id=user.id,
+        user_name=user.name,
+        hubspot_user_id=user.hubspot_user_id,
+        deleted_by=deleted_by,
+        unlinked_leads=unlinked,
+    ))
+    db.session.delete(user)
+    db.session.commit()
+
+    log("WARN", "users", "Usuario eliminado", {
+        "id": user_id, "name": user.name, "hubspot_id": user.hubspot_user_id,
+        "deleted_by": deleted_by, "unlinked_leads": unlinked,
+    })
+    return jsonify({"message": "Usuario eliminado", "unlinkedLeads": unlinked}), 200
+
+
+# ────── HubSpot owners ────────────────────────────────────────────────────
+HUBSPOT_OWNERS_URL = "https://api.hubapi.com/crm/v3/owners"
+
+
+def _hubspot_headers():
+    return {"Authorization": f"Bearer {os.getenv('HUBSPOT_TOKEN')}"}
+
+
+def _owner_name(owner):
+    full = f"{owner.get('firstName') or ''} {owner.get('lastName') or ''}".strip()
+    return full or owner.get("email") or str(owner.get("id"))
+
+
+@app.route('/api/hubspot/owners', methods=['GET'])
+def get_hubspot_owners():
+    """Owners activos de HubSpot que todavía no son usuarios del dashboard."""
+    existing = {u.hubspot_user_id for u in User.query.all() if u.hubspot_user_id}
+    owners, after = [], None
+    try:
+        while True:
+            params = {"limit": 100, "archived": "false"}
+            if after:
+                params["after"] = after
+            r = requests.get(HUBSPOT_OWNERS_URL, headers=_hubspot_headers(), params=params, timeout=30)
+            r.raise_for_status()
+            data = r.json()
+            owners += data.get("results", [])
+            after = data.get("paging", {}).get("next", {}).get("after")
+            if not after:
+                break
+    except requests.RequestException as e:
+        log("ERROR", "hubspot", "Error al obtener owners", {"error": str(e)})
+        return jsonify({"error": "No se pudo obtener la lista de usuarios de HubSpot"}), 502
+
+    result = [
+        {"id": str(o["id"]), "name": _owner_name(o), "email": o.get("email") or ""}
+        for o in owners
+        if str(o["id"]) not in existing
+    ]
+    result.sort(key=lambda o: o["name"].lower())
+    return jsonify(result), 200
+
+
+# ────── Function: create_user ─────────────────────────────────────────────
+# ─── Requires a HubSpot owner ID that exists, is active and isn't used yet
+# ─── Name and email come from HubSpot; the user starts with automation OFF
+# ──────────────────────────────────────────────────────────────────────────
+@app.route('/api/users/', methods=['POST'])
+def create_user():
+    data = request.json or {}
+
+    hubspot_id = str(data.get("hubspot_user_id") or "").strip()
+    if not hubspot_id:
+        return jsonify({"error": "El usuario debe tener un ID de HubSpot"}), 400
+    if User.query.filter_by(hubspot_user_id=hubspot_id).first():
+        return jsonify({"error": "Ya existe un usuario con ese ID de HubSpot"}), 409
+
+    market_ids = data.get("market_ids") or []
+    pipelines = data.get("pipelines") or []
+    max_stock = data.get("max_stock")
+    restock_threshold = data.get("restock_threshold")
+    if not market_ids:
+        return jsonify({"error": "El usuario debe tener al menos un mercado"}), 400
+    if not pipelines:
+        return jsonify({"error": "El usuario debe tener al menos un pipeline"}), 400
+    if not isinstance(max_stock, int) or max_stock <= 0:
+        return jsonify({"error": "Max stock debe ser mayor que 0"}), 400
+    if not isinstance(restock_threshold, int) or not 0 <= restock_threshold < max_stock:
+        return jsonify({"error": "El umbral de recarga debe estar entre 0 y max stock"}), 400
+
+    markets = [db.session.get(Market, mid) for mid in market_ids]
+    if any(m is None for m in markets):
+        return jsonify({"error": "Mercado no válido"}), 400
+
+    # The ID must exist in HubSpot as an active owner; if HubSpot can't confirm it, nothing is created
+    try:
+        r = requests.get(f"{HUBSPOT_OWNERS_URL}/{hubspot_id}", headers=_hubspot_headers(),
+                         params={"archived": "false"}, timeout=30)
+    except requests.RequestException as e:
+        log("ERROR", "hubspot", "Error al validar owner", {"hubspot_id": hubspot_id, "error": str(e)})
+        return jsonify({"error": "No se pudo validar el ID en HubSpot"}), 502
+    if r.status_code == 404:
+        return jsonify({"error": "El ID no corresponde a ningún usuario activo de HubSpot"}), 400
+    if r.status_code != 200:
+        return jsonify({"error": "No se pudo validar el ID en HubSpot"}), 502
+
+    owner = r.json()
+    email = owner.get("email") or None
+    if email and User.query.filter_by(email=email).first():
+        return jsonify({"error": "Ya existe un usuario con ese email"}), 409
+
+    user = User(
+        name=_owner_name(owner),
+        email=email,
+        hubspot_user_id=hubspot_id,
+        role=data.get("role") or "BDR",
+        max_stock=max_stock,
+        restock_threshold=restock_threshold,
+        allowed_pipelines=pipelines,
+        target_e_percent=data.get("target_e_percent"),
+        automation_enabled=False,
+    )
+    user.markets = markets
+    db.session.add(user)
+    db.session.commit()
+
+    log("INFO", "users", "Usuario creado", {"id": user.id, "name": user.name, "hubspot_id": hubspot_id})
+    return jsonify({"id": user.id, "message": "Usuario creado"}), 201
+
+
 @app.route('/api/users/<int:user_id>/leads', methods=['GET'])
 def get_user_leads(user_id):
     user = db.session.get(User, user_id)
@@ -289,10 +453,11 @@ def get_user_leads(user_id):
 
 @app.route('/api/stock-control', methods=['GET'])
 def get_dashboard_stats():
-    # Note: includes Qualified leads (only Disqualified and Deleted excluded)
-    ALIVE_FILTER = ~Lead.stage.ilike('%Disqualified%') & (Lead.stage != DELETED_STAGE) & not_academy()
+    # Alive = still being worked (same definition as SDR stock and distribution)
+    ALIVE_FILTER = active_lead()
     POOL_FILTER = pool_lead()
-    WORKLOAD_FILTER = active_lead()
+    QUALIFIED_FILTER = not_academy() & Lead.stage.ilike('%Qualified%') & ~Lead.stage.ilike('%Disqualified%')
+    DISQUALIFIED_FILTER = not_academy() & Lead.stage.ilike('%Disqualified%')
 
     # ─── 1. HERO METRICS ────────────────────────────────────
     total_vivos = db.session.query(func.count(Lead.id)).filter(ALIVE_FILTER).scalar() or 0
@@ -310,14 +475,8 @@ def get_dashboard_stats():
     ).scalar()
     score_promedio = round(avg_score_raw) if avg_score_raw is not None else 0
 
-    total_calificados = db.session.query(func.count(Lead.id)).filter(
-        ALIVE_FILTER, Lead.stage.ilike('%Qualified%')
-    ).scalar() or 0
-
-    total_descalificados = db.session.query(func.count(Lead.id)).filter(
-        not_academy(),
-        Lead.stage.ilike('%Disqualified%')
-    ).scalar() or 0
+    total_calificados = db.session.query(func.count(Lead.id)).filter(QUALIFIED_FILTER).scalar() or 0
+    total_descalificados = db.session.query(func.count(Lead.id)).filter(DISQUALIFIED_FILTER).scalar() or 0
 
     decididos = total_calificados + total_descalificados
 
@@ -359,13 +518,11 @@ def get_dashboard_stats():
     pipeline_raw = {name: count for name, count in pipeline_counts}
     pipeline_mm = pipeline_raw.get("Mid-Market Leads", 0)
     pipeline_ent = pipeline_raw.get("Enterprise Leads", 0)
-    pipeline_lead = pipeline_raw.get("Lead pipeline", 0)
-    pipeline_total = pipeline_mm + pipeline_ent + pipeline_lead
+    pipeline_total = pipeline_mm + pipeline_ent
 
     pipeline_data = []
     for raw_name, count in pipeline_counts:
         config = {
-            "Lead pipeline": {"name": "Lead",       "color": "#64748b"},
             "Mid-Market Leads":    {"name": "Mid-Market", "color": "#6366f1"},
             "Enterprise Leads":    {"name": "Enterprise", "color": "#10b981"},
         }.get(raw_name, {"name": raw_name or "Otro", "color": "#94a3b8"})
@@ -381,11 +538,13 @@ def get_dashboard_stats():
     ratio_mm_ent = round(pipeline_mm / pipeline_ent, 1) if pipeline_ent > 0 else 0.0
 
     # ─── 3. LEADS POR MERCADO ──────────────────────────────
-    MARKET_NAMES_BY_ID = {1: "España", 2: "Brasil - Portugal", 3: "Francia",
-                          4: "LATAM", 5: "Italia", 6: "USA"}
-    MARKET_FLAGS_BY_ID = {1: "🇪🇸", 2: "🇧🇷🇵🇹", 3: "🇫🇷",
-                          4: "🌎", 5: "🇮🇹", 6: "🇺🇸"}
     MARKET_FLAG_CODES = {1: "es", 2: "br", 3: "fr", 4: "mx", 5: "it", 6: "us"}
+
+    # Free slots per market of active SDRs (same split distribution uses)
+    huecos_by_market = {}
+    for sdr in User.query.filter(User.automation_enabled == True).all():
+        for mid, space in compute_market_spaces(sdr).items():
+            huecos_by_market[mid] = huecos_by_market.get(mid, 0) + space
 
     def count_for(market_id, user_assigned, extra_filters=None, pipeline_like=None):
         base = ALIVE_FILTER if user_assigned is True else POOL_FILTER
@@ -415,7 +574,8 @@ def get_dashboard_stats():
 
     market_stacked_data = []
 
-    for market_id in [1, 2, 3, 4, 5, 6]:
+    for market in Market.query.order_by(Market.id).all():
+        market_id = market.id
         asignados = count_for(market_id, True)
         en_pool = count_for(market_id, False)
 
@@ -444,8 +604,8 @@ def get_dashboard_stats():
         pct = round(raw_pct, 1)
 
         market_stacked_data.append({
-            "name": MARKET_NAMES_BY_ID.get(market_id, f"Mercado {market_id}"),
-            "flag": MARKET_FLAGS_BY_ID.get(market_id, "❓"),
+            "name": market.name,
+            "flag": market.flag,
             "flagCode": MARKET_FLAG_CODES.get(market_id, ""),
             "asignados": asignados,
             "enPool": en_pool,
@@ -458,6 +618,7 @@ def get_dashboard_stats():
             "asigIN": asig_in,
             "asigOUT": asig_out,
             "pct": pct,
+            "huecos": huecos_by_market.get(market_id, 0),
         })
 
     # Sin mercado
@@ -483,6 +644,7 @@ def get_dashboard_stats():
             "poolMM": 0, "poolENT": 0, "poolIN": 0, "poolOUT": 0,
             "asigMM": 0, "asigENT": 0, "asigIN": 0, "asigOUT": 0,
             "pct": round(raw_pct, 1),
+            "huecos": 0,
         })
 
     # ─── 4. ESTADOS ────────────────────────────────────────
@@ -501,21 +663,12 @@ def get_dashboard_stats():
         (Lead.stage.ilike('%Contacto%')) |
         (Lead.stage.ilike('%Hot%'))
     ).scalar() or 0
-    qual_count = db.session.query(func.count(Lead.id)).filter(
-        BASE_FILTER,
-        Lead.stage.ilike('%Qualified%'),
-        ~Lead.stage.ilike('%Disqualified%')
-    ).scalar() or 0
-    disq_count = db.session.query(func.count(Lead.id)).filter(
-        BASE_FILTER, Lead.stage.ilike('%Disqualified%')
-    ).scalar() or 0
-
     state_data = [
         {"name": "New",   "value": new_count},
         {"name": "Att.",  "value": att_count},
         {"name": "Cont.", "value": cont_count},
-        {"name": "Qual.", "value": qual_count},
-        {"name": "Disq.", "value": disq_count},
+        {"name": "Qual.", "value": total_calificados},
+        {"name": "Disq.", "value": total_descalificados},
     ]
 
     # ─── 5. CARGA POR SDR ──────────────────────────────────
@@ -523,20 +676,51 @@ def get_dashboard_stats():
     sdr_workload_data = []
     for u in users:
         current_stock = db.session.query(func.count(Lead.id)).filter(
-            Lead.user_id == u.id, WORKLOAD_FILTER
+            Lead.user_id == u.id, ALIVE_FILTER
         ).scalar() or 0
         max_stock = u.max_stock if (u.max_stock and u.max_stock > 0) else 10
         sdr_workload_data.append({
-            "name": (u.name or "SDR").split()[0],
+            "id": u.id,
+            "name": u.name or "SDR",
+            "marketIds": [m.id for m in u.markets],
             "cargaNormal": min(current_stock, max_stock),
             "sobrecarga": max(0, current_stock - max_stock),
             "maxStock": max_stock,
             "automation_enabled": u.automation_enabled,
         })
 
+    # ─── 6. LEADS FUERA DEL POOL ───────────────────────────
+    # Active leads without owner that can't enter the pool, by reason (a lead can have several)
+    UNOWNED = ALIVE_FILTER & ((Lead.raw_owner.is_(None)) | (Lead.raw_owner == '')) & Lead.user_id.is_(None)
+    BLOCK_REASONS = {
+        "noMarket":    Lead.market_id.is_(None),
+        "noScore":     Lead.score.is_(None),
+        "noSegment":   Lead.segment.is_(None),
+        "notNeuronUP": ~func.coalesce(Lead.vertical, '').ilike('%NeuronUP%'),
+    }
+    pool_blocked = {
+        key: db.session.query(func.count(Lead.id)).filter(UNOWNED, cond).scalar() or 0
+        for key, cond in BLOCK_REASONS.items()
+    }
+    pool_blocked["total"] = db.session.query(func.count(Lead.id)).filter(
+        UNOWNED, or_(*BLOCK_REASONS.values())
+    ).scalar() or 0
+
+    # Active leads owned in HubSpot by someone who is not a local user
+    external_rows = db.session.query(Lead.raw_owner, func.count(Lead.id)).filter(
+        ALIVE_FILTER, Lead.raw_owner.isnot(None), Lead.raw_owner != '', Lead.user_id.is_(None)
+    ).group_by(Lead.raw_owner).order_by(func.count(Lead.id).desc()).all()
+    external_owner = {
+        "total": sum(count for _, count in external_rows),
+        "byOwner": [{"ownerId": owner, "count": count} for owner, count in external_rows],
+    }
+
     # ─── RESPONSE ──────────────────────────────────────────
+    last_sync = get_settings().last_sync_timestamp
     return jsonify({
         "stats": {
+            # Last HubSpot change imported by the sync (UTC)
+            "lastSync": last_sync.isoformat() + "Z" if last_sync else None,
             # Hero
             "totalLeadsVivos": total_vivos,
             "leadsEnPool": leads_en_pool,
@@ -558,10 +742,8 @@ def get_dashboard_stats():
             "pipelineData": pipeline_data,
             "pipelineMM": pipeline_mm,
             "pipelineENT": pipeline_ent,
-            "pipelineLead": pipeline_lead,
             "pipelineMMPct": pct_of_pipeline(pipeline_mm),
             "pipelineENTPct": pct_of_pipeline(pipeline_ent),
-            "pipelineLeadPct": pct_of_pipeline(pipeline_lead),
             "ratioMMENT": ratio_mm_ent,
             # Mercados
             "marketStackedData": market_stacked_data,
@@ -569,14 +751,76 @@ def get_dashboard_stats():
             "stateData": state_data,
             # SDRs
             "sdrWorkloadData": sdr_workload_data,
+            # Leads fuera del pool
+            "poolBlocked": pool_blocked,
+            "externalOwner": external_owner,
         }
     }), 200
+
+def _iso_utc(dt):
+    return dt.isoformat() + "Z" if dt else None
+
+
+@app.route('/api/distribution-runs', methods=['GET'])
+def get_distribution_runs():
+    """Últimas ejecuciones de la distribución, con resumen por usuario."""
+    limit = min(request.args.get('limit', 30, type=int), 200)
+    include_empty = request.args.get('include_empty', '0') == '1'
+
+    q = DistributionRun.query
+    if not include_empty:
+        q = q.filter(or_(DistributionRun.total_assigned > 0, DistributionRun.status != 'ok'))
+    runs = q.order_by(DistributionRun.started_at.desc()).limit(limit).all()
+
+    # Leads per user and run, in one query
+    by_user = {}
+    if runs:
+        rows = db.session.query(
+            DistributionAssignment.run_id, DistributionAssignment.user_name, func.count(DistributionAssignment.id)
+        ).filter(
+            DistributionAssignment.run_id.in_([r.id for r in runs])
+        ).group_by(DistributionAssignment.run_id, DistributionAssignment.user_name).all()
+        for run_id, user_name, count in rows:
+            by_user.setdefault(run_id, []).append({"name": user_name, "count": count})
+
+    return jsonify([{
+        "id": r.id,
+        "startedAt": _iso_utc(r.started_at),
+        "finishedAt": _iso_utc(r.finished_at),
+        "trigger": r.trigger,
+        "status": r.status,
+        "totalAssigned": r.total_assigned,
+        "restarts": r.restarts,
+        "note": r.note,
+        "error": r.error,
+        "byUser": sorted(by_user.get(r.id, []), key=lambda u: -u["count"]),
+    } for r in runs]), 200
+
+
+@app.route('/api/distribution-runs/<int:run_id>', methods=['GET'])
+def get_distribution_run(run_id):
+    """Leads asignados en una ejecución concreta."""
+    run = db.session.get(DistributionRun, run_id)
+    if not run:
+        return jsonify({"error": "Ejecución no encontrada"}), 404
+
+    assignments = sorted(run.assignments, key=lambda a: (a.user_name or "", a.assigned_at))
+    return jsonify([{
+        "leadId": a.lead_id,
+        "leadName": a.lead_name,
+        "userName": a.user_name,
+        "marketId": a.market_id,
+        "pipeline": a.pipeline,
+        "score": a.score,
+        "assignedAt": _iso_utc(a.assigned_at),
+    } for a in assignments]), 200
+
 
 @app.route('/api/distribute', methods=['POST'])
 def distribute_leads():
     """Dispara la distribución automática de leads."""
     try:
-        assigned = run_distribution()
+        assigned = run_distribution_logged('manual')
         return jsonify({
             "message": "Distribución completada",
             "assigned": assigned
@@ -628,20 +872,6 @@ def update_market_automation(market_id):
     
     db.session.commit()
     return jsonify({"message": "Mercado actualizado"}), 200
-
-
-@app.route('/api/users/by-name/<name>', methods=['GET'])
-def get_user_by_name(name):
-    """Busca usuarios cuyo nombre contenga el texto dado."""
-    users = User.query.filter(User.name.ilike(f'%{name}%')).all()
-    result = [{
-        "id": u.id,
-        "owner_name": u.name,
-        "automation_enabled": u.automation_enabled,
-    } for u in users]
-    return jsonify(result), 200
-
-
 
 
 @app.route('/api/users/<int:user_id>/market-targets', methods=['PUT'])

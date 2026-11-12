@@ -111,3 +111,54 @@ class UserMarketTarget(db.Model):
     
     def __repr__(self):
         return f'<UserMarketTarget user={self.user_id} market={self.market_id} pct={self.target_percent}>'
+
+
+# ────── User deletions (audit) ────────────────────────────────────────────
+# ─── One row per user deleted from the dashboard: who was deleted and by whom
+# ──────────────────────────────────────────────────────────────────────────
+class UserDeletion(db.Model):
+    __tablename__ = 'user_deletions'
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, nullable=False)
+    user_name = db.Column(db.String(100))
+    hubspot_user_id = db.Column(db.String(100))
+    deleted_by = db.Column(db.String(100), nullable=False)
+    unlinked_leads = db.Column(db.Integer, nullable=False, default=0)
+    deleted_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+# ────── Distribution history ──────────────────────────────────────────────
+# ─── One DistributionRun per execution of run_distribution
+# ─── One DistributionAssignment per lead assigned in that run
+# ─── Names are stored as a snapshot so the history stays readable later
+# ──────────────────────────────────────────────────────────────────────────
+class DistributionRun(db.Model):
+    __tablename__ = 'distribution_runs'
+
+    id = db.Column(db.Integer, primary_key=True)
+    started_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+    finished_at = db.Column(db.DateTime, nullable=True)
+    trigger = db.Column(db.String(20), nullable=False)               # automatica | manual | script
+    status = db.Column(db.String(20), nullable=False, default='running')  # running | ok | error
+    total_assigned = db.Column(db.Integer, nullable=False, default=0)
+    restarts = db.Column(db.Integer, nullable=False, default=0)
+    note = db.Column(db.String(255), nullable=True)
+    error = db.Column(db.Text, nullable=True)
+
+    assignments = db.relationship('DistributionAssignment', backref='run', cascade='all, delete-orphan')
+
+
+class DistributionAssignment(db.Model):
+    __tablename__ = 'distribution_assignments'
+
+    id = db.Column(db.Integer, primary_key=True)
+    run_id = db.Column(db.Integer, db.ForeignKey('distribution_runs.id', ondelete='CASCADE'), nullable=False, index=True)
+    lead_id = db.Column(db.String(100), nullable=False)
+    lead_name = db.Column(db.String(255))
+    user_id = db.Column(db.Integer, nullable=True)
+    user_name = db.Column(db.String(100))
+    market_id = db.Column(db.Integer, nullable=True)
+    pipeline = db.Column(db.String(100))
+    score = db.Column(db.Integer, nullable=True)
+    assigned_at = db.Column(db.DateTime, default=datetime.utcnow)
